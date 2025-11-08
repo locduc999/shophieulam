@@ -3,3 +3,6 @@ pandas
 sqlalchemy
 psycopg2-binary
 cloudinary
+openpyxl
+requests
+Pillow

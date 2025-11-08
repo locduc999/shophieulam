@@ -1,16 +1,23 @@
 import streamlit as st
-from datetime import datetime, timedelta
+from datetime import datetime
 import os
 import pandas as pd
+import requests
+from io import BytesIO
 
 # Import thư viện Database
-from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, ForeignKey, Text, func
+from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, ForeignKey, Text
 from sqlalchemy.orm import sessionmaker, declarative_base, relationship, joinedload 
 
 # Import thư viện Cloudinary
 import cloudinary
 from cloudinary.uploader import upload
-from cloudinary.api import delete_resources # Cần cho việc xóa file
+from cloudinary.api import delete_resources
+
+# Import thư viện Excel và Ảnh
+from openpyxl import Workbook
+from openpyxl.drawing.image import Image as ExcelImage 
+from PIL import Image
 
 # ---------- Database setup - Định nghĩa các Model ----------
 Base = declarative_base()
@@ -22,7 +29,6 @@ class Product(Base):
     price = Column(Float, default=0.0)
     cost_price = Column(Float, default=0.0) 
     stock = Column(Integer, default=0)
-    # image_path LÀ URL CỦA CLOUDINARY
     image_path = Column(String, default='') 
     notes = Column(Text, default='')
 
@@ -56,10 +62,8 @@ class StockMovement(Base):
 
 # ---------- Database connection (PostgreSQL/RENDER) ----------
 
-# Tên key bí mật (sẽ dùng trong Streamlit Secrets)
 CONNECTION_SECRET_KEY = "DB_CONNECTION_URL"
 
-# Hàm kết nối và tạo engine, dùng cache để chỉ chạy 1 lần
 @st.cache_resource(ttl=3600)
 def get_remote_engine():
     if CONNECTION_SECRET_KEY not in st.secrets:
@@ -95,26 +99,22 @@ SessionLocal = sessionmaker(bind=engine)
 # ---------- CLOUDINARY CONFIGURATION ----------
 @st.cache_resource
 def configure_cloudinary():
-    # Kiểm tra tất cả các key cần thiết
     required_keys = ['CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET']
     if any(key not in st.secrets for key in required_keys):
-        st.warning("⚠️ Thiếu cấu hình Cloudinary trong Secrets. Ảnh sẽ KHÔNG được lưu bền vững.")
+        # st.warning("⚠️ Thiếu cấu hình Cloudinary trong Secrets. Ảnh sẽ KHÔNG được lưu bền vững.")
         return False
         
     try:
-        config = cloudinary.config(
+        cloudinary.config(
             cloud_name=st.secrets['CLOUDINARY_CLOUD_NAME'],
             api_key=st.secrets['CLOUDINARY_API_KEY'],
             api_secret=st.secrets['CLOUDINARY_API_SECRET'],
             secure=True
         )
-        # st.success("✅ Cấu hình Cloudinary thành công.")
-        return config
-    except Exception as e:
-        st.error(f"❌ Lỗi cấu hình Cloudinary: {e}")
+        return True
+    except:
         return False
 
-# Khởi tạo Cloudinary Config 
 configure_cloudinary()
 
 
@@ -149,10 +149,8 @@ def extract_public_id(url):
     """Hàm hỗ trợ lấy Public ID Cloudinary từ URL."""
     if not url: return None
     try:
-        # Tách phần shop_manager_products/filename.ext
         parts = url.split('/shop_manager_products/')
         if len(parts) > 1:
-            # Lấy tên file (loại bỏ phần mở rộng .jpg/.png)
             filename = parts[1]
             return f"shop_manager_products/{os.path.splitext(filename)[0]}"
         return None
@@ -169,23 +167,23 @@ def add_product(name, price, cost_price, stock, notes='', image_file=None):
         local_filename = f"{name.replace(' ', '_')}_{datetime.now().strftime('%Y%m%d%H%M%S')}{file_extension}"
         local_path = os.path.join("images", local_filename)
 
-        # 1. LƯU ẢNH CỤC BỘ (Backup cho Local PC)
+        # 1. LƯU ẢNH CỤC BỘ (Backup)
         try:
             os.makedirs("images", exist_ok=True)
             with open(local_path, "wb") as f:
                 f.write(file_bytes)
             st.toast(f"✅ Đã lưu ảnh cục bộ: {local_path}")
-        except Exception as e:
-            st.warning(f"❌ Cảnh báo: Lỗi khi lưu ảnh cục bộ: {e}")
+        except:
+            st.warning(f"❌ Cảnh báo: Không thể lưu ảnh cục bộ.")
             
-        # 2. TẢI ẢNH LÊN CLOUDINARY (Lưu bền vững cho Cloud App)
+        # 2. TẢI ẢNH LÊN CLOUDINARY (Lưu bền vững)
         if configure_cloudinary():
             try:
                 upload_result = upload(file_bytes, folder="shop_manager_products")
                 img_url = upload_result['secure_url']
                 st.toast("✅ Đã tải ảnh lên Cloudinary!")
-            except Exception as e:
-                st.error(f"❌ Lỗi: Không thể tải ảnh lên Cloudinary. Ảnh sẽ KHÔNG hiển thị trên Cloud App.")
+            except:
+                st.error(f"❌ Lỗi: Không thể tải ảnh lên Cloud App.")
                 img_url = '' 
             
     # 3. LƯU DATABASE (LUÔN LƯU URL Cloudinary)
@@ -220,13 +218,13 @@ def update_product(product_id, name, price, cost_price, notes, image_file=None, 
                     st.toast("✅ Đã xóa ảnh cũ trên Cloudinary!")
                 except:
                     pass
-            p.image_path = '' # Xóa URL trong DB
+            p.image_path = '' 
         
         # --- 2. Xử lý Tải ảnh MỚI ---
         if image_file:
             file_bytes = image_file.getvalue()
             
-            # Xóa ảnh Cloudinary cũ nếu chưa bị xóa ở bước 1 (khi upload mới)
+            # Xóa ảnh Cloudinary cũ (nếu có)
             if old_image_url and not remove_image and configure_cloudinary():
                  public_id_to_delete = extract_public_id(old_image_url)
                  if public_id_to_delete:
@@ -252,9 +250,9 @@ def update_product(product_id, name, price, cost_price, notes, image_file=None, 
             if configure_cloudinary():
                 try:
                     upload_result = upload(file_bytes, folder="shop_manager_products")
-                    p.image_path = upload_result['secure_url'] # Cập nhật URL mới vào DB
+                    p.image_path = upload_result['secure_url'] 
                     st.toast("✅ Đã tải ảnh mới lên Cloudinary!")
-                except Exception as e:
+                except:
                     st.error(f"❌ Lỗi: Không thể tải ảnh mới lên Cloudinary.")
                 
         # --- 3. Cập nhật các trường dữ liệu ---
@@ -380,7 +378,6 @@ elif menu == 'Sản phẩm':
                 
             notes = st.text_area('Ghi chú', value=p_to_edit.notes or '', key='edit_notes')
             
-            # Image Handling
             st.markdown('**Quản lý Ảnh**')
             current_image = p_to_edit.image_path
             
@@ -477,7 +474,6 @@ elif menu == 'Sản phẩm':
             cols = st.columns([1, 1, 2, 2, 1, 1, 1])
             
             with cols[0]:
-                # Hiển thị ảnh từ URL Cloudinary
                 if p.image_path and p.image_path.startswith('http'):
                     st.image(p.image_path, width=60)
                 else:
@@ -506,25 +502,360 @@ elif menu == 'Sản phẩm':
     else:
         st.info('Chưa có sản phẩm nào được thêm.')
 
-# --- Các phần khác (Đơn hàng, Nhập kho, Thống kê, Xuất dữ liệu) giữ nguyên logic ---
-# ... (Để đảm bảo tính đầy đủ, bạn cần sao chép các phần còn lại từ code trước đó của bạn)
-# ...
 # --- Đơn hàng (POS) ---
 elif menu == 'Đơn hàng (POS)':
     st.header('🛒 POS - Tạo đơn bán')
-    # ... (code POS)
+    st.markdown('***(Chức năng dành cho nhân viên cửa hàng)***')
+    products = load_products() 
+    active_products = [p for p in products if p.stock > 0]
+    
+    status_placeholder = st.empty() 
 
+    if not active_products:
+        st.info('Chưa có sản phẩm còn tồn kho để bán.')
+    else:
+        st.markdown('### Chọn sản phẩm và số lượng bán')
+        order_items_input = {}
+        total_estimated = 0.0
+
+        cols = st.columns([1, 1, 3, 1, 1])
+        cols[0].markdown('**Ảnh**')
+        cols[1].markdown('**ID**')
+        cols[2].markdown('**Tên sản phẩm / Giá**')
+        cols[3].markdown('**Tồn**')
+        cols[4].markdown('**SL Bán**')
+        st.markdown('---')
+
+        for p in active_products:
+            c = st.columns([1, 1, 3, 1, 1])
+            
+            with c[0]:
+                if p.image_path and p.image_path.startswith('http'):
+                    st.image(p.image_path, width=60)
+                else:
+                    st.write('🖼️')
+                    
+            c[1].write(p.id)
+            c[2].write(f'{p.name} (Bán: {p.price:,.0f} VND)')
+            
+            stock_display = f'**{p.stock}**' if p.stock > 10 else f'**:red[{p.stock}]**'
+            c[3].markdown(stock_display)
+            
+            qty = c[4].number_input(
+                'SL', 
+                min_value=0, 
+                max_value=p.stock, 
+                value=0, 
+                key=f'qty_pos_{p.id}', 
+                label_visibility="collapsed"
+            )
+            
+            if qty > 0:
+                order_items_input[p.id] = int(qty)
+                total_estimated += p.price * qty
+            
+            st.markdown('---')
+
+        st.divider()
+        st.markdown(f"#### 💰 Tổng tiền: **{total_estimated:,.0f} VND**")
+
+        if st.button('✅ Thanh toán / Tạo đơn', type='primary'):
+            try:
+                if not order_items_input:
+                    status_placeholder.warning('Chưa chọn sản phẩm để tạo đơn.')
+                else:
+                    order_items_list = [{'product_id': pid, 'qty': qty} for pid, qty in order_items_input.items()]
+                    
+                    order_id, order_total = create_order(order_items_list)
+                    
+                    status_placeholder.success(f'🎉 Đã tạo đơn **#{order_id}** thành công! Tổng cộng: **{order_total:,.0f} VND**.')
+                    clear_data_cache()
+                    
+            except ValueError as e:
+                status_placeholder.error(f"❌ Lỗi tồn kho: {e}")
+            except Exception as e:
+                status_placeholder.error(f"❌ Lỗi hệ thống khi tạo đơn: {e}")
+                
 # --- Nhập kho ---
 elif menu == 'Nhập kho':
     st.header('➕ Nhập/Xuất kho (Stock Movement)')
-    # ... (code Nhập kho)
+    products = load_products()
+    
+    if not products:
+        st.warning('Vui lòng thêm sản phẩm trước khi nhập kho.')
+        
+    with st.form('stock_adjustment'):
+        product_options = {p.id: f"{p.name} (Tồn: {p.stock})" for p in products}
+        
+        selected_option = st.selectbox('Chọn sản phẩm', options=list(product_options.values()))
+        
+        selected_id = next((pid for pid, name_stock in product_options.items() if name_stock == selected_option), None)
 
-# --- Thống kê & Báo cáo ---
+        if selected_id:
+            st.info(f"Sản phẩm đang chọn: **{selected_option}**")
+            
+            change = st.number_input('Số lượng thay đổi (+ để nhập, - để xuất/hỏng)', step=1, value=0)
+            reason = st.text_area('Lý do (Nhập hàng/Kiểm kho/Hỏng hóc...)')
+            
+            submitted = st.form_submit_button('Cập nhật tồn kho')
+            
+            if submitted and change != 0:
+                try:
+                    add_stock_movement(selected_id, int(change), reason)
+                    st.success(f'✅ Đã cập nhật **{change}** đơn vị cho sản phẩm.')
+                    clear_data_cache()
+                    st.rerun() 
+                except Exception as e:
+                    st.error(f"Lỗi: {e}")
+            elif submitted and change == 0:
+                st.warning('Vui lòng nhập số lượng thay đổi.')
+
+# ----------------------------------------------------------------------
+# 📊 Thống kê & Báo cáo 
+# ----------------------------------------------------------------------
+
 elif menu == 'Thống kê & Báo cáo':
     st.header('📊 Thống kê & Báo cáo Bán hàng')
-    # ... (code Thống kê)
+    
+    orders = load_orders() 
+    if not orders:
+        st.info('Chưa có dữ liệu đơn hàng để thống kê.')
+    else:
+        order_data = []
+        for o in orders:
+            for item in o.items:
+                item_cost_price = item.cost_price if hasattr(item, 'cost_price') else 0.0
+                gross_profit = item.qty * (item.price - item_cost_price)
+                
+                order_data.append({
+                    'Order ID': o.id,
+                    'Ngày': o.created_at.date(),
+                    'Tháng': o.created_at.strftime('%Y-%m'),
+                    'Tên sản phẩm': item.product.name,
+                    'Sản phẩm ID': item.product_id,
+                    'Số lượng bán': item.qty,
+                    'Giá Bán (SP)': item.price,
+                    'Giá Nhập (SP)': item_cost_price,
+                    'Tổng tiền Bán Item': item.qty * item.price,
+                    'Tổng Vốn Item': item.qty * item.cost_price,
+                    'Lợi nhuận Gộp Item': gross_profit,
+                    'Tổng tiền Đơn': o.total
+                })
+        
+        df_orders = pd.DataFrame(order_data)
+        
+        with st.expander('📈 1. Tổng quan Doanh thu & Lợi nhuận', expanded=True):
+            
+            total_orders_count = df_orders['Order ID'].nunique()
+            total_revenue = df_orders.groupby('Order ID')['Tổng tiền Đơn'].first().sum() 
+            total_gross_profit = df_orders['Lợi nhuận Gộp Item'].sum()
+            
+            col_a, col_b, col_c = st.columns(3)
+            col_a.metric('Tổng Doanh thu (Sales)', f"{total_revenue:,.0f} VND")
+            col_b.metric('Tổng Lợi nhuận Gộp', f"{total_gross_profit:,.0f} VND", delta=f"{total_gross_profit / total_revenue * 100:.2f}%" if total_revenue > 0 else None)
+            col_c.metric('Doanh thu TB/Đơn', f"{total_revenue / total_orders_count:,.0f} VND" if total_orders_count > 0 else "0 VND")
 
-# --- Xuất dữ liệu ---
+        with st.expander('📅 2. Biểu đồ Doanh thu & Lợi nhuận theo thời gian'):
+            
+            daily_sales = df_orders.groupby('Order ID')['Tổng tiền Đơn'].first().reset_index()
+            daily_sales['Ngày'] = df_orders.groupby('Order ID')['Ngày'].first().reset_index()['Ngày']
+            revenue_by_date = daily_sales.groupby('Ngày')['Tổng tiền Đơn'].sum().reset_index().rename(columns={'Tổng tiền Đơn': 'Doanh thu'})
+            
+            profit_by_date = df_orders.groupby('Ngày')['Lợi nhuận Gộp Item'].sum().reset_index().rename(columns={'Lợi nhuận Gộp Item': 'Lợi nhuận'})
+
+            chart_data = pd.merge(revenue_by_date, profit_by_date, on='Ngày', how='outer').set_index('Ngày')
+            
+            st.line_chart(chart_data)
+            st.dataframe(chart_data.sort_values(by='Ngày', ascending=False), use_container_width=True)
+
+        with st.expander('🥇 3. Top 5 sản phẩm bán chạy nhất & Lợi nhuận'):
+            
+            product_sales = df_orders.groupby('Tên sản phẩm').agg(
+                {'Số lượng bán': 'sum', 'Lợi nhuận Gộp Item': 'sum'}
+            ).reset_index()
+            product_sales = product_sales.sort_values(by='Số lượng bán', ascending=False).head(5)
+            
+            col_bar, col_data = st.columns([2, 1])
+            with col_bar:
+                st.bar_chart(product_sales.set_index('Tên sản phẩm')['Lợi nhuận Gộp Item'])
+                st.caption('Lợi nhuận gộp theo Top 5 sản phẩm bán chạy')
+            with col_data:
+                st.dataframe(product_sales, hide_index=True)
+
+        with st.expander('🧾 4. Lịch sử các đơn hàng chi tiết (Log POS)'):
+            
+            def format_order_details(group):
+                items = []
+                for _, row in group.iterrows():
+                    items.append(f"{row['Tên sản phẩm']} x {row['Số lượng bán']} ({row['Giá Bán (SP)']:,.0f} VND)")
+                return " | ".join(items)
+
+            order_summary = df_orders.groupby('Order ID').agg(
+                Ngày=('Ngày', 'first'),
+                Tổng_tiền=('Tổng tiền Đơn', 'first'),
+                Tổng_Lợi_nhuận=('Lợi nhuận Gộp Item', 'sum')
+            ).reset_index()
+
+            details_series = df_orders.groupby('Order ID').apply(format_order_details).rename('Chi tiết sản phẩm')
+            
+            order_summary = pd.merge(order_summary, details_series.reset_index(), on='Order ID')
+
+            order_summary = order_summary.rename(columns={
+                'Order ID': 'ID',
+                'Ngày': 'Ngày tạo',
+                'Tổng_tiền': 'Tổng tiền (VND)',
+                'Tổng_Lợi_nhuận': 'Lợi nhuận Gộp (VND)',
+            })
+            
+            st.dataframe(order_summary.sort_values(by='Ngày tạo', ascending=False), use_container_width=True, hide_index=True)
+
+# ----------------------------------------------------------------------
+# 💾 Xuất dữ liệu (Excel/CSV) 
+# ----------------------------------------------------------------------
+
 elif menu == 'Xuất dữ liệu':
     st.header('💾 Xuất Log & Báo cáo')
-    # ... (code Xuất dữ liệu)
+    
+    products = load_products()
+    orders = load_orders()
+    movements = load_stock_movements()
+
+    # --- 1. Xuất Báo cáo Sản phẩm kèm Ảnh (.xlsx) ---
+    st.subheader('1. Xuất Báo cáo Sản phẩm kèm Ảnh (.xlsx)')
+    
+    @st.cache_data(show_spinner=False)
+    def create_excel_report_with_images(products_list):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "BaoCaoSanPham"
+
+        headers = ['ID', 'Tên sản phẩm', 'Giá Bán', 'Giá Nhập', 'Tồn kho', 'Ghi chú', 'URL Ảnh']
+        ws.cell(row=1, column=1, value="Ảnh") 
+        for col_num, header in enumerate(headers, 2):
+            ws.cell(row=1, column=col_num, value=header)
+            
+        ws.row_dimensions[1].height = 20
+        ws.column_dimensions['A'].width = 12 
+
+        for row_num, p in enumerate(products_list, 2):
+            # 1. Ghi dữ liệu vào các cột B-H
+            ws.cell(row=row_num, column=2, value=p.id)
+            ws.cell(row=row_num, column=3, value=p.name)
+            ws.cell(row=row_num, column=4, value=p.price)
+            ws.cell(row=row_num, column=5, value=p.cost_price)
+            ws.cell(row=row_num, column=6, value=p.stock)
+            ws.cell(row=row_num, column=7, value=p.notes)
+            ws.cell(row=row_num, column=8, value=p.image_path)
+            
+            # 2. Xử lý và Nhúng Ảnh (Cột A)
+            if p.image_path and p.image_path.startswith('http'):
+                try:
+                    response = requests.get(p.image_path)
+                    img_data = BytesIO(response.content)
+                    
+                    target_size = (80, 80) 
+                    
+                    pil_img = Image.open(img_data)
+                    pil_img = pil_img.resize(target_size)
+                    
+                    resized_img_io = BytesIO()
+                    # Cần xác định format, nếu không có, dùng PNG
+                    pil_img.save(resized_img_io, format=pil_img.format or 'PNG') 
+                    
+                    final_img = ExcelImage(resized_img_io)
+
+                    # Thiết lập chiều cao hàng đủ chứa ảnh
+                    ws.row_dimensions[row_num].height = 60 
+
+                    # Nhúng ảnh vào cell A[row_num]
+                    ws.add_image(final_img, f'A{row_num}') 
+
+                except:
+                    pass 
+
+        output = BytesIO()
+        wb.save(output)
+        return output.getvalue()
+
+    if products:
+        if st.button('⬇️ Tải file Excel Báo cáo (.xlsx)', type='primary'):
+            with st.spinner('Đang tạo báo cáo và nhúng ảnh, vui lòng đợi...'):
+                try:
+                    xlsx_data = create_excel_report_with_images(products)
+                    
+                    st.download_button(
+                        label="Tải file Excel",
+                        data=xlsx_data,
+                        file_name=f'BaoCaoSanPham_KemAnh_{datetime.now().strftime("%Y%m%d_%H%M")}.xlsx',
+                        mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+                    )
+                    st.success("✅ Đã tạo file Excel thành công!")
+                except Exception as e:
+                    st.error(f"❌ Lỗi khi tạo file Excel: {e}")
+    else:
+        st.info('Không có dữ liệu sản phẩm để xuất file Excel.')
+
+
+    # --- 2. Xuất Log Đơn hàng chi tiết (.csv) ---
+    st.subheader('2. Xuất Log Đơn hàng chi tiết (Orders & Items)')
+    
+    df_orders_export = pd.DataFrame() 
+
+    if orders:
+        order_data = []
+        for o in orders:
+            for item in o.items:
+                item_cost_price = item.cost_price if hasattr(item, 'cost_price') else 0.0
+                order_data.append({
+                    'Order ID': o.id,
+                    'Created At': o.created_at.strftime('%Y-%m-%d %H:%M:%S'),
+                    'Product ID': item.product_id,
+                    'Product Name': item.product.name,
+                    'Quantity': item.qty,
+                    'Selling Price (per item)': item.price,
+                    'Cost Price (per item)': item.cost_price,
+                    'Gross Profit (per item)': item.price - item.cost_price,
+                    'Total Order Value': o.total
+                })
+        df_orders_export = pd.DataFrame(order_data)
+
+    if not df_orders_export.empty:
+        csv_orders = df_orders_export.to_csv(index=False).encode('utf-8')
+        st.download_button(
+            label="Tải Log Đơn hàng chi tiết (.csv)",
+            data=csv_orders,
+            file_name='shop_orders_detail_log.csv',
+            mime='text/csv',
+        )
+        st.success(f"Log Đơn hàng ({len(df_orders_export)} dòng) đã sẵn sàng để tải xuống.")
+    else:
+        st.info('Không có dữ liệu đơn hàng để xuất.')
+
+    # --- 3. Xuất Log Nhập/Xuất kho (Stock Movements) ---
+    st.subheader('3. Xuất Log Nhập/Xuất kho (Stock Movements)')
+    
+    df_movements = pd.DataFrame()
+
+    if movements:
+        movement_data = [{
+            'Movement ID': m.id,
+            'Timestamp': m.timestamp.strftime('%Y-%m-%d %H:%M:%S'),
+            'Product ID': m.product_id,
+            'Product Name': m.product.name,
+            'Change (+Nhập/-Xuất)': m.change,
+            'Reason': m.reason,
+            'Current Stock': m.product.stock 
+        } for m in movements]
+        df_movements = pd.DataFrame(movement_data)
+        
+        csv_movements = df_movements.to_csv(index=False).encode('utf-8')
+        st.download_button(
+            label="Tải Log Kho (.csv)",
+            data=csv_movements,
+            file_name='shop_stock_movements_log.csv',
+            mime='text/csv',
+        )
+        st.success(f"Log Kho ({len(df_movements)} dòng) đã sẵn sàng để tải xuống.")
+
+    else:
+        st.info('Không có dữ liệu thay đổi kho để xuất.')
